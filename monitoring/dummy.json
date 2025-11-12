@@ -1,0 +1,20 @@
+{
+  "textPayload": "Received push payload {\"data\":\"eyJuYW1lIjoidGVzdC5jc3YiLCJidWNrZXQiOiJteS1idWNrZXQiLCJzaXplIjoxMDI0LCJjb250ZW50VHlwZSI6InRleHQvY3N2In0=\"}",
+  "insertId": "1r038kye4secx",
+  "resource": {
+    "type": "workflows.googleapis.com/Workflow",
+    "labels": {
+      "resource_container": "607748495856",
+      "location": "us-central1",
+      "workflow_id": "event-processor-workflow"
+    }
+  },
+  "timestamp": "2025-11-05T18:05:29.141139109Z",
+  "severity": "INFO",
+  "labels": {
+    "revision_id": "000016-e62",
+    "execution_id": "65a903f8-92c6-4aac-9af3-51ec047ed6f2"
+  },
+  "logName": "projects/sada-seed-2025-sandbox/logs/Workflows",
+  "receiveTimestamp": "2025-11-05T18:05:29.141139109Z"
+}

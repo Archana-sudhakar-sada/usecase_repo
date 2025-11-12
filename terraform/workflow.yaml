@@ -1,0 +1,173 @@
+main:
+  params: [request]
+
+  steps:
+    # 1️⃣ Log the incoming request
+    - log_request:
+        call: sys.log
+        args:
+          text: $${json.encode_to_string(request)}
+          severity: INFO
+
+    # 2️⃣ Decode the event (Pub/Sub or direct GCS)
+    - decode_event:
+        try:
+          steps:
+            # Detect if this is a Pub/Sub push message
+            - assign_event:
+                assign:
+                  - is_pubsub: $${"message" in request}
+                  - raw_event: $${request}
+
+            # If Pub/Sub, decode base64 and parse JSON
+            - decode_pubsub:
+                switch:
+                  - condition: $${is_pubsub == true}
+                    steps:
+                      - extract_data:
+                          assign:
+                            - base64_data: $${request.message.data}
+                            - message_id: $${request.message.messageId}
+                            - publish_time: $${request.message.publishTime}
+                      - decode_base64:
+                          assign:
+                            - decoded_str: $${text.decode(base64.decode(base64_data))}
+                      - parse_json:
+                          assign:
+                            - message_str: $${json.decode(decoded_str)}
+                            - message_data: $${json.decode(message_str)}
+
+                  - condition: true
+                    steps:
+                      - use_raw_event:
+                          assign:
+                            - message_data: $${raw_event}
+
+        except:
+          as: e
+          steps:
+            - log_decode_error:
+                call: sys.log
+                args:
+                  text: $${json.encode_to_string(e)}
+                  severity: ERROR
+            - return_decode_error:
+                return: "Failed to decode message"
+
+    # 3️⃣ Extract GCS object info
+    - extract_gcs_info:
+        assign:
+          - bucket: $${message_data.bucket}
+          - object: $${message_data.name}
+          - eventType: $${default(map.get(message_data, "resourceState"), "OBJECT_FINALIZE")}
+          - timeCreated: $${message_data.timeCreated}
+          - size: $${default(map.get(message_data, "size"), "0")}
+          - contentType: $${default(map.get(message_data, "contentType"), "unknown")}
+
+    # 4️⃣ Timestamps
+    - init_timestamps:
+        assign:
+          - received_timestamp: $${time.format(sys.now())}
+
+    # 5️⃣ Validate input
+    - validate_input:
+        switch:
+          - condition: $${bucket == "" or object == ""}
+            steps:
+              - log_invalid_input:
+                  call: sys.log
+                  args:
+                    text: "Invalid input - missing bucket or object"
+                    severity: ERROR
+              - return_error:
+                  return: "Invalid input"
+
+    # 6️⃣ Log start of processing
+    - log_processing_start:
+        call: sys.log
+        args:
+          text: $${object}
+          severity: INFO
+
+    # 7️⃣ Validate file
+    - validate_file:
+        assign:
+          - file_parts: $${text.split(object, ".")}
+          - file_extension: $${file_parts[len(file_parts) - 1]}
+          - valid_extensions: ["csv", "txt", "json", "xml", "parquet", "jpg", "jpeg", "png", "gif"]
+          - is_valid: $${file_extension in valid_extensions}
+          - file_size_int: $${int(size)}
+          - max_size: 104857600  # 100 MB
+          - size_valid: $${file_size_int <= max_size}
+          - final_validation: $${is_valid and size_valid}
+          - processed_timestamp: $${time.format(sys.now())}
+
+    # 8️⃣ Publish results based on validation
+    - check_validation_result:
+        switch:
+          - condition: $${final_validation == true}
+            steps:
+              - log_valid:
+                  call: sys.log
+                  args:
+                    text: "Valid file: $${object}"
+                    severity: INFO
+
+              - build_valid_payload:
+                  assign:
+                    - valid_payload:
+                        file_name: $${object}
+                        date_received: $${received_timestamp}
+                        date_processed: $${processed_timestamp}
+
+              - publish_valid:
+                  call: googleapis.pubsub.v1.projects.topics.publish
+                  args:
+                    topic: projects/${project_id}/topics/${processed_records_topic}
+                    body:
+                      messages:
+                        - data: $${base64.encode(json.encode(valid_payload))}
+                          attributes:
+                            status: "valid"
+
+              
+              - log_published_valid:
+                  call: sys.log
+                  args:
+                    text: $${object}
+                    severity: INFO
+
+          - condition: true
+            steps:
+              - log_invalid:
+                  call: sys.log
+                  args:
+                    text: "Invalid file: $${object}"
+                    severity: WARNING
+
+              - build_invalid_payload:
+                  assign:
+                    - invalid_payload:
+                        file_name: $${object}
+                        date_received: $${received_timestamp}
+                        date_processed: $${processed_timestamp}
+
+              - publish_invalid:
+                  call: googleapis.pubsub.v1.projects.topics.publish
+                  args:
+                    topic: projects/${project_id}/topics/${processed_records_topic}
+                    body:
+                      messages:
+                        - data: $${base64.encode(json.encode(invalid_payload))}
+                          attributes:
+                            status: "invalid"
+              
+              - log_published_invalid:
+                  call: sys.log
+                  args:
+                    text: $${object}
+                    severity: INFO
+
+    # 9️⃣ Return success
+    - return_success:
+        return: $${object}

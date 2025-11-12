@@ -1,0 +1,157 @@
+main:
+  params: [request]
+
+  steps:
+    - log_request:
+        call: sys.log
+        args:
+          text: $${json.encode_to_string(request)}
+          severity: INFO
+          
+    - decode_pubsub_message:
+        try:
+          steps:
+            - extract_message:
+                assign:
+                  - base64_data: $${request.message.data}
+                  - message_id: $${request.message.messageId}
+                  - publish_time: $${request.message.publishTime}
+            
+            - decode_message:
+                assign:
+                  - decoded_data: $${text.decode(base64.decode(base64_data))}
+            
+            - parse_json:
+                assign:
+                  - message_data: $${json.decode(decoded_data)}
+            
+            - extract_gcs_info:
+                assign:
+                  - bucket: $${message_data.bucket}
+                  - object: $${message_data.name}
+                  - eventType: $${default(map.get(message_data, "resourceState"), "OBJECT_FINALIZE")}
+                  - timeCreated: $${message_data.timeCreated}
+                  - size: $${default(map.get(message_data, "size"), "0")}
+                  - contentType: $${default(map.get(message_data, "contentType"), "unknown")}
+        except:
+          as: e
+          steps:
+            - log_decode_error:
+                call: sys.log
+                args:
+                  text: $${json.encode_to_string(e)}
+                  severity: ERROR
+            - return_decode_error:
+                return: "Failed to decode message"
+    
+    - init_timestamps:
+        assign:
+          - current_time: $${sys.now()}
+          - received_timestamp: $${time.format(current_time)}
+    
+    - validate_input:
+        switch:
+          - condition: $${bucket == "" or object == ""}
+            steps:
+              - log_invalid_input:
+                  call: sys.log
+                  args:
+                    text: "Invalid input - missing bucket or object"
+                    severity: ERROR
+              - return_error:
+                  return: "Invalid input"
+    
+    - log_processing_start:
+        call: sys.log
+        args:
+          text: $${object}
+          severity: INFO
+    
+    - dummy_validation:
+        assign:
+          - file_parts: $${text.split(object, ".")}
+          - file_extension: $${file_parts[len(file_parts) - 1]}
+          - valid_extensions: ["csv", "txt", "json", "xml", "parquet", "jpg", "jpeg", "png", "gif"]
+          - is_valid: $${file_extension in valid_extensions}
+          - file_size_int: $${int(size)}
+          - max_size: 104857600
+          - size_valid: $${file_size_int <= max_size}
+          - final_validation: $${is_valid and size_valid}
+    
+    - calculate_processed_time:
+        assign:
+          - processed_timestamp: $${time.format(sys.now())}
+    
+    - check_validation_result:
+        switch:
+          - condition: $${final_validation == true}
+            steps:
+              - log_valid:
+                  call: sys.log
+                  args:
+                    text: $${object}
+                    severity: INFO
+              
+              - build_valid_payload:
+                  assign:
+                    - valid_payload:
+                        file_name: $${object}
+                        date_received: $${received_timestamp}
+                        date_processed: $${processed_timestamp}
+              
+              - publish_valid:
+                  call: googleapis.pubsub.v1.projects.topics.publish
+                  args:
+                    topic: projects/${project_id}/topics/${processed_records_topic}
+                    body:
+                      messages:
+                        - data: $${base64.encode(json.encode_to_string(valid_payload))}
+                          attributes:
+                            status: "valid"
+                            file_extension: $${file_extension}
+              
+              - log_published_valid:
+                  call: sys.log
+                  args:
+                    text: $${object}
+                    severity: INFO
+          
+          - condition: true
+            steps:
+              - determine_error:
+                  assign:
+                    - error_msg_extension: "Invalid file extension. Allowed: csv, txt, json, xml, parquet, jpg, jpeg, png, gif"
+                    - error_msg_size: "File too large. Max: 100MB"
+                    - error_reason: $${if(not is_valid, error_msg_extension, error_msg_size)}
+              
+              - log_invalid:
+                  call: sys.log
+                  args:
+                    text: $${object}
+                    severity: WARNING
+              
+              - build_invalid_payload:
+                  assign:
+                    - invalid_payload:
+                        file_name: $${object}
+                        date_received: $${received_timestamp}
+                        date_processed: $${processed_timestamp}
+              
+              - publish_invalid:
+                  call: googleapis.pubsub.v1.projects.topics.publish
+                  args:
+                    topic: projects/${project_id}/topics/${processed_records_topic}
+                    body:
+                      messages:
+                        - data: $${base64.encode(json.encode_to_string(invalid_payload))}
+                          attributes:
+                            status: "invalid"
+              
+              - log_published_invalid:
+                  call: sys.log
+                  args:
+                    text: $${object}
+                    severity: INFO
+    
+    - return_success:
+        return: $${object}
